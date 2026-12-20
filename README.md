@@ -99,6 +99,14 @@ snapcraft push fast_*.snap
 snapcraft release fast <revision> <channel>
 ```
 
+## Test
+
+```sh
+go build ./...
+go vet ./...
+go test ./...
+```
+
 ## Bug
 
 for bug report just open new issue
