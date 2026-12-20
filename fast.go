@@ -1,14 +1,33 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/ddo/go-fast"
 	"github.com/ddo/go-spin"
 )
+
+type statusState struct {
+	mu   sync.Mutex
+	text string
+}
+
+func (s *statusState) Set(text string) {
+	s.mu.Lock()
+	s.text = text
+	s.mu.Unlock()
+}
+
+func (s *statusState) Get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.text
+}
 
 func main() {
 	var kb, mb, gb, silent bool
@@ -19,20 +38,30 @@ func main() {
 
 	flag.Parse()
 
-	if kb && (mb || gb) || (mb && kb) {
-		fmt.Println("You may have at most one formating switch. Choose either -k, -m, or -g")
-		os.Exit(-1)
+	if err := validateFormatFlags(kb, mb, gb); err != nil {
+		fmt.Println(err)
+		os.Exit(2)
 	}
 
-	status := ""
+	status := &statusState{}
 	spinner := spin.New("")
 
 	// output
 	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	done := make(chan struct{})
+	var spinnerWG sync.WaitGroup
 	if !silent {
+		spinnerWG.Add(1)
 		go func() {
-			for range ticker.C {
-				fmt.Printf("%c[2K %s  %s\r", 27, spinner.Spin(), status)
+			defer spinnerWG.Done()
+			for {
+				select {
+				case <-ticker.C:
+					fmt.Printf("%c[2K %s  %s\r", 27, spinner.Spin(), status.Get())
+				case <-done:
+					return
+				}
 			}
 		}()
 	}
@@ -47,7 +76,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	status = "connecting"
+	status.Set("connecting")
 
 	// get urls
 	urls, err := fastCom.GetUrls()
@@ -56,38 +85,60 @@ func main() {
 		os.Exit(1)
 	}
 
-	status = "loading"
+	status.Set("loading")
 
 	// measure
 	KbpsChan := make(chan float64)
+	outputDone := make(chan struct{})
 
 	go func() {
+		defer close(outputDone)
 		var value, units string
 		for Kbps := range KbpsChan {
 			value, units = format(Kbps, kb, mb, gb)
 			// don't print the units of measurement if explicitly asked for
 			if kb || mb || gb {
-				status = fmt.Sprintf("%s", value)
+				status.Set(fmt.Sprintf("%s", value))
 			} else {
-				status = fmt.Sprintf("%s %s", value, units)
+				status.Set(fmt.Sprintf("%s %s", value, units))
 			}
-
-		}
-		if silent {
-			fmt.Printf("%s\n", status)
-		} else {
-			fmt.Printf("\r%c[2K -> %s\n", 27, status)
 		}
 	}()
 
 	err = fastCom.Measure(urls, KbpsChan)
 	ticker.Stop()
+	close(done)
+	spinnerWG.Wait()
 	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+	<-outputDone
+
+	if silent {
+		fmt.Printf("%s\n", status.Get())
+	} else {
+		fmt.Printf("\r%c[2K -> %s\n", 27, status.Get())
+	}
 
 	return
+}
+
+func validateFormatFlags(kb, mb, gb bool) error {
+	count := 0
+	if kb {
+		count++
+	}
+	if mb {
+		count++
+	}
+	if gb {
+		count++
+	}
+	if count > 1 {
+		return errors.New("You may have at most one formatting switch. Choose either -k, -m, or -g")
+	}
+	return nil
 }
 
 func formatGbps(Kbps float64) (string, string, float64) {
@@ -120,9 +171,9 @@ func format(Kbps float64, kb bool, mb bool, gb bool) (string, string) {
 		f, unit, value = formatMbps(Kbps)
 	} else if gb {
 		f, unit, value = formatGbps(Kbps)
-	} else if Kbps > 1000000 { // Gbps
+	} else if Kbps >= 1000000 { // Gbps
 		f, unit, value = formatGbps(Kbps)
-	} else if Kbps > 1000 { // Mbps
+	} else if Kbps >= 1000 { // Mbps
 		f, unit, value = formatMbps(Kbps)
 	} else {
 		f, unit, value = formatKbps(Kbps)
